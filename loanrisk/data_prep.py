@@ -28,6 +28,11 @@ USECOLS = [
     "annual_inc", "issue_d", "loan_status", "purpose", "dti", "delinq_2yrs", "earliest_cr_line",
     "fico_range_low", "fico_range_high", "inq_last_6mths", "open_acc", "pub_rec", "revol_bal",
     "revol_util", "total_acc", "mort_acc", "pub_rec_bankruptcies", "application_type", "addr_state",
+    # Extra credit-bureau attributes pulled at application time (used by the enhanced feature set).
+    # The detailed "bureau 2.0" fields exist only for loans issued from 2012 onwards; earlier rows are NaN.
+    "verification_status", "mths_since_last_delinq", "mths_since_last_record", "mths_since_recent_inq",
+    "acc_open_past_24mths", "tot_hi_cred_lim", "tot_cur_bal", "total_rev_hi_lim", "bc_util", "pct_tl_nvr_dlq",
+    "num_tl_90g_dpd_24m", "num_accts_ever_120_pd", "collections_12_mths_ex_med", "emp_title",
 ]
 STATUS_MAP = {
     "Fully Paid": 0, "Charged Off": 1, "Default": 1,
@@ -84,6 +89,20 @@ def prepare(sample_size: int | None = 150_000) -> pd.DataFrame:
         "interest_rate": pd.to_numeric(raw["int_rate"].astype(str).str.rstrip("%"), errors="coerce"),
         "loan_purpose": raw["purpose"].replace({"educational": "education"}),
         "expected_emi": raw["installment"],
+        "income_verification": raw["verification_status"].fillna("Not Verified"),
+        "months_since_last_delinquency": raw["mths_since_last_delinq"],
+        "months_since_last_public_record": raw["mths_since_last_record"],
+        "months_since_recent_inquiry": raw["mths_since_recent_inq"],
+        "accounts_opened_24m": raw["acc_open_past_24mths"],
+        "total_credit_limit": raw["tot_hi_cred_lim"],
+        "total_current_balance": raw["tot_cur_bal"],
+        "revolving_credit_limit": raw["total_rev_hi_lim"],
+        "bankcard_utilization": raw["bc_util"],
+        "pct_accounts_never_delinquent": raw["pct_tl_nvr_dlq"],
+        "serious_delinquencies_24m": raw["num_tl_90g_dpd_24m"],
+        "accounts_ever_120dpd": raw["num_accts_ever_120_pd"],
+        "collections_12m": raw["collections_12_mths_ex_med"],
+        "job_title": raw["emp_title"].astype("string").str.strip().str.lower(),  # high-cardinality ablation only
         "issue_year": issue.dt.year,
         "audit_region": raw["addr_state"].map(REGION).fillna("Other"),
         "default": raw["loan_status"].map(STATUS_MAP).astype(int),

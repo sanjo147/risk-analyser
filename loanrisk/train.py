@@ -110,6 +110,16 @@ def bootstrap_auc(y, p, n=300, seed=RANDOM_STATE):
     return float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
 
 
+def split_indices(y) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Stratified 60/20/20 train / validation / test split shared by training and experiments."""
+    idx = np.arange(len(y))
+    idx_train, idx_tmp = train_test_split(idx, test_size=0.4, stratify=y, random_state=RANDOM_STATE)
+    idx_val, idx_test = train_test_split(idx_tmp, test_size=0.5, stratify=y[idx_tmp], random_state=RANDOM_STATE)
+    assert not (set(idx_train) & set(idx_test)) and not (set(idx_val) & set(idx_test))
+    assert not (set(idx_train) & set(idx_val))
+    return idx_train, idx_val, idx_test
+
+
 def main():
     t0 = time.time()
     FIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -118,10 +128,7 @@ def main():
     X = build_model_features(data)
     y = data["default"].values
 
-    idx = np.arange(len(data))
-    idx_train, idx_tmp = train_test_split(idx, test_size=0.4, stratify=y, random_state=RANDOM_STATE)
-    idx_val, idx_test = train_test_split(idx_tmp, test_size=0.5, stratify=y[idx_tmp], random_state=RANDOM_STATE)
-    assert not (set(idx_train) & set(idx_test)) and not (set(idx_val) & set(idx_test))
+    idx_train, idx_val, idx_test = split_indices(y)
     Xtr, Xva, Xte = X.iloc[idx_train], X.iloc[idx_val], X.iloc[idx_test]
     ytr, yva, yte = y[idx_train], y[idx_val], y[idx_test]
     print(f"train={len(ytr):,} valid={len(yva):,} test={len(yte):,}  default rate train={ytr.mean():.3%}")
