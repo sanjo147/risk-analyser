@@ -7,8 +7,9 @@ import numpy as np
 import pandas as pd
 
 from .schema import (
-    CATEGORICAL_FEATURES, CRITICAL_FIELDS, FIELD_MAP, FIELDS, LOAN_PURPOSES, MODEL_FEATURES,
-    NUMERIC_FEATURES, PROHIBITED_FEATURES, RESIDENTIAL,
+    BASE_CATEGORICAL_FEATURES, BASE_NUMERIC_FEATURES, BUREAU_FIELDS, CATEGORICAL_FEATURES, CRITICAL_FIELDS,
+    FIELD_MAP, FIELDS, INCOME_VERIFICATION, LOAN_PURPOSES, MODEL_FEATURES, NUMERIC_FEATURES, PROHIBITED_FEATURES,
+    RESIDENTIAL,
 )
 
 
@@ -92,6 +93,20 @@ def _clean_residential(v):
     return _RES_ALIASES.get(k, "Other")
 
 
+_VERIFICATION_ALIASES = {
+    "verified": "Verified", "yes": "Verified", "y": "Verified", "true": "Verified", "1": "Verified",
+    "sourceverified": "Source Verified", "source": "Source Verified",
+    "notverified": "Not Verified", "unverified": "Not Verified", "no": "Not Verified", "n": "Not Verified",
+    "false": "Not Verified", "0": "Not Verified",
+}
+
+
+def _clean_verification(v):
+    if pd.isna(v) or str(v).strip() == "":
+        return np.nan
+    return _VERIFICATION_ALIASES.get(_norm(v), "Not Verified")
+
+
 def _to_number(s: pd.Series, tenure: bool = False) -> pd.Series:
     if s.dtype.kind in "biuf":
         return s.astype(float)
@@ -111,6 +126,15 @@ def amortized_emi(principal, annual_rate_pct, months):
     with np.errstate(divide="ignore", invalid="ignore"):
         emi = np.where(r > 0, principal * r * (1 + r) ** n / ((1 + r) ** n - 1), principal / n)
     return emi
+
+
+# Core (v1) optional inputs: a missing value here is imputed and lowers prediction confidence.
+CORE_OPTIONAL_FIELDS = [c for c in BASE_NUMERIC_FEATURES + BASE_CATEGORICAL_FEATURES
+                        if c in FIELD_MAP and c not in CRITICAL_FIELDS]
+# Extended bureau inputs. Blank is a legitimate state for the "months since ..." fields (no event on record),
+# so these are reported separately rather than counted as imputed.
+BUREAU_SCORED_FIELDS = [c for c in BUREAU_FIELDS if c not in ("months_since_last_delinquency",
+                                                               "months_since_last_public_record")]
 
 
 def clean_applicants(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -135,6 +159,7 @@ def clean_applicants(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
             df[f.name] = _to_number(df[f.name], tenure=f.name == "loan_tenure_months")
     df["loan_purpose"] = df["loan_purpose"].map(_clean_purpose)
     df["residential_status"] = df["residential_status"].map(_clean_residential)
+    df["income_verification"] = df["income_verification"].map(_clean_verification)
 
     # Range checks: out-of-range values are set to missing and reported.
     for f in FIELDS:
@@ -179,40 +204,94 @@ def clean_applicants(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
                                field=", ".join(missing),
                                message="Prediction cannot be generated - missing critical information: "
                                        + ", ".join(missing)))
-        optional_missing = [FIELD_MAP[c].label for c in NUMERIC_FEATURES + CATEGORICAL_FEATURES
-                            if c in FIELD_MAP and c not in CRITICAL_FIELDS and pd.isna(df[c].iat[i])]
+        optional_missing = [FIELD_MAP[c].label for c in CORE_OPTIONAL_FIELDS if pd.isna(df[c].iat[i])]
         if optional_missing and not missing:
             issues.append(dict(row=i + 1, applicant_id=df["applicant_id"].iat[i], severity="info",
                                field=", ".join(optional_missing),
                                message="Not provided - filled with the training-data typical value "
                                        "(reduces prediction confidence)."))
+        bureau_given = sum(pd.notna(df[c].iat[i]) for c in BUREAU_SCORED_FIELDS)
+        if bureau_given == 0 and not missing:
+            issues.append(dict(row=i + 1, applicant_id=df["applicant_id"].iat[i], severity="info",
+                               field="Extended bureau fields",
+                               message="Extended credit-bureau data not provided - scored like training loans that "
+                                       "had no extended bureau report (supplying it improves accuracy)."))
     issues_df = pd.DataFrame(issues, columns=["row", "applicant_id", "severity", "field", "message"])
     err_ids = set(issues_df.loc[issues_df.severity == "error", "applicant_id"])
     df["can_predict"] = ~df["applicant_id"].isin(err_ids)
-    n_missing_optional = df[[c for c in MODEL_FEATURES if c in df.columns and c not in CRITICAL_FIELDS]].isna().sum(axis=1)
-    df["n_imputed_features"] = n_missing_optional
+    df["n_imputed_features"] = df[CORE_OPTIONAL_FIELDS].isna().sum(axis=1)
+    df["n_bureau_fields"] = df[BUREAU_SCORED_FIELDS].notna().sum(axis=1)
     return df.reset_index(drop=True), issues_df
 
 
 # ----------------------------------------------------------------------------- features
-def build_model_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Canonical applicant fields -> model feature matrix (currency-independent ratios)."""
-    income = df["monthly_income"].astype(float) + df["additional_income"].fillna(0).astype(float)
+def _num(df: pd.DataFrame, c: str) -> pd.Series:
+    if c not in df:
+        return pd.Series(np.nan, index=df.index, dtype=float)
+    return pd.to_numeric(df[c], errors="coerce").astype(float)
+
+
+def _safe_div(a: pd.Series, b: pd.Series) -> pd.Series:
+    return (a / b.where(b > 0)).replace([np.inf, -np.inf], np.nan)
+
+
+def build_base_features(df: pd.DataFrame) -> pd.DataFrame:
+    """v1 feature matrix (19 features) - used only to score the frozen baseline model for comparison."""
+    income = _num(df, "monthly_income") + _num(df, "additional_income").fillna(0)
     income = income.where(income > 0)
-    emi = df["expected_emi"].astype(float)
     X = pd.DataFrame(index=df.index)
-    X["credit_score"] = df["credit_score"]
-    X["interest_rate"] = df["interest_rate"]
-    X["loan_tenure_months"] = df["loan_tenure_months"]
-    X["dti_ratio"] = df["dti_ratio"]
-    X["loan_to_income"] = df["loan_amount"] / (income * 12)
-    X["emi_to_income"] = emi / income
-    X["debt_to_annual_income"] = df["outstanding_debt"] / (income * 12)
+    for c in ["credit_score", "interest_rate", "loan_tenure_months", "dti_ratio"]:
+        X[c] = _num(df, c)
+    X["loan_to_income"] = _num(df, "loan_amount") / (income * 12)
+    X["emi_to_income"] = _num(df, "expected_emi") / income
+    X["debt_to_annual_income"] = _num(df, "outstanding_debt") / (income * 12)
     for c in ["credit_utilization", "credit_history_years", "employment_years", "delayed_payments_2y",
               "recent_inquiries", "active_loans", "previous_loans", "previous_defaults", "bankruptcies",
               "mortgage_accounts"]:
-        X[c] = df[c]
-    X["residential_status"] = df["residential_status"].astype(object)
-    X["loan_purpose"] = df["loan_purpose"].astype(object)
+        X[c] = _num(df, c)
+    for c in BASE_CATEGORICAL_FEATURES:
+        X[c] = df[c].astype(object) if c in df else np.nan
+    X[BASE_NUMERIC_FEATURES] = X[BASE_NUMERIC_FEATURES].astype(float).replace([np.inf, -np.inf], np.nan)
+    return X[BASE_NUMERIC_FEATURES + BASE_CATEGORICAL_FEATURES]
+
+
+def build_model_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Canonical applicant fields -> model feature matrix (currency-independent ratios, bureau attributes,
+    velocity / recency flags and missing-value indicators).
+
+    Every feature is a deterministic row-wise formula - nothing is learned from data here - so the same
+    function serves training and inference without leakage or train/serve skew.
+    """
+    X = build_base_features(df)
+    annual_income = (_num(df, "monthly_income") + _num(df, "additional_income").fillna(0)) * 12
+    for c in ["months_since_last_delinquency", "months_since_last_public_record", "months_since_recent_inquiry",
+              "accounts_opened_24m", "bankcard_utilization", "pct_accounts_never_delinquent",
+              "serious_delinquencies_24m", "accounts_ever_120dpd", "collections_12m"]:
+        X[c] = _num(df, c)
+    # A blank "months since last delinquency" means "never delinquent" - but not when late payments in the last
+    # two years are reported; then the recency is unknown and is set to the middle of that 2-year window.
+    late_unknown = X["months_since_last_delinquency"].isna() & (X["delayed_payments_2y"] > 0)
+    X.loc[late_unknown, "months_since_last_delinquency"] = 12.0
+
+    X["post_loan_dti"] = X["dti_ratio"] + 100 * X["emi_to_income"]  # payment shock after the new EMI
+    X["total_balance_to_income"] = _safe_div(_num(df, "total_current_balance"), annual_income)
+    X["credit_limit_to_income"] = _safe_div(_num(df, "total_credit_limit"), annual_income)
+    X["loan_to_credit_limit"] = _safe_div(_num(df, "loan_amount"), _num(df, "total_credit_limit"))
+    X["revolving_headroom_to_loan"] = _safe_div(_num(df, "revolving_credit_limit") - _num(df, "outstanding_debt"),
+                                                _num(df, "loan_amount"))
+    X["inquiry_velocity"] = X["recent_inquiries"] / X["credit_history_years"].clip(lower=0.5)
+    X["account_opening_velocity"] = X["accounts_opened_24m"] / X["active_loans"].clip(lower=1)
+
+    msld = X["months_since_last_delinquency"]
+    X["recent_delinquency_12m"] = (msld <= 12).astype(float)
+    X["any_delinquency_2y_and_utilization_high"] = ((X["delayed_payments_2y"] > 0)
+                                                    & (X["credit_utilization"] > 75)).astype(float)
+    X["never_delinquent_flag"] = msld.isna().astype(float)
+    X["no_public_record_flag"] = X["months_since_last_public_record"].isna().astype(float)
+    X["employment_years_missing"] = X["employment_years"].isna().astype(float)
+    X["dti_missing"] = X["dti_ratio"].isna().astype(float)
+    X["utilization_missing"] = X["credit_utilization"].isna().astype(float)
+    X["bureau_detail_missing"] = _num(df, "total_credit_limit").isna().astype(float)
+    X["income_verification"] = df["income_verification"].astype(object) if "income_verification" in df else np.nan
     X[NUMERIC_FEATURES] = X[NUMERIC_FEATURES].astype(float).replace([np.inf, -np.inf], np.nan)
     return X[MODEL_FEATURES]

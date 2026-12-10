@@ -35,6 +35,7 @@ from sklearn.neighbors import KNeighborsClassifier  # noqa: E402
 from sklearn.pipeline import Pipeline  # noqa: E402
 from sklearn.tree import DecisionTreeClassifier  # noqa: E402
 from sklearn.utils.class_weight import compute_sample_weight  # noqa: E402
+from lightgbm import LGBMClassifier  # noqa: E402
 from xgboost import XGBClassifier  # noqa: E402
 
 from .config import (  # noqa: E402
@@ -44,50 +45,49 @@ from .explain import ModelExplainer  # noqa: E402
 from .features import build_model_features  # noqa: E402
 from .preprocess import make_preprocessor  # noqa: E402
 from .risk import approve_threshold, categorize, wilson_ci  # noqa: E402
-from .schema import CATEGORICAL_FEATURES, FEATURE_LABELS, MODEL_FEATURES, NUMERIC_FEATURES  # noqa: E402
+from .schema import (  # noqa: E402
+    CATEGORICAL_FEATURES, FEATURE_LABELS, FEATURE_MONOTONE, MODEL_FEATURES, NUMERIC_FEATURES,
+)
 
 CV_SUBSAMPLE = 50_000
-CONSTRAINED_MODEL = "XGBoost"
+CONSTRAINED_MODELS = ("LightGBM", "XGBoost")  # monotonic-constrained, preferred when statistically tied
 SELECTION_TOLERANCE = 0.005
 
-
-# Monotonic constraints for XGBoost (standard practice in credit scoring): the model may only learn
-# relationships in the economically expected direction, which keeps explanations coherent.
-# +1 = higher value can only raise risk, -1 = can only lower it, 0 = unconstrained.
-MONOTONE = {
-    "credit_score": -1, "interest_rate": 1, "loan_tenure_months": 1, "dti_ratio": 1, "loan_to_income": 1,
-    "emi_to_income": 1, "credit_utilization": 1, "credit_history_years": -1, "delayed_payments_2y": 1,
-    "recent_inquiries": 1, "previous_defaults": 1, "bankruptcies": 1,
-}
+# Hyper-parameters found by Optuna (5-fold stratified CV, PR-AUC objective) in `python -m loanrisk.experiment`;
+# see reports/EXPERIMENT_RESULTS.md. Class weighting did not help once probabilities were calibrated, so the
+# boosted models are trained unweighted and calibrated afterwards.
+LGBM_TUNED = dict(learning_rate=0.0425, num_leaves=110, min_child_samples=469, subsample=0.80, subsample_freq=1,
+                  colsample_bytree=0.49, reg_lambda=0.0054, reg_alpha=0.0017, n_estimators=200)
+XGB_TUNED = dict(learning_rate=0.0212, max_depth=5, min_child_weight=60.2, subsample=0.76, colsample_bytree=0.49,
+                 reg_lambda=0.447, reg_alpha=0.0086, gamma=3.52, n_estimators=700)
 
 
-def monotone_vector() -> tuple:
-    # Numeric features come first in the transformed matrix; the trailing one-hot columns (whose count can
-    # vary between CV folds) are left unconstrained, which XGBoost allows for a shorter vector.
-    return tuple(MONOTONE.get(f, 0) for f in NUMERIC_FEATURES)
+def monotone_vector() -> list[int]:
+    # Target-encoded matrix layout: all numeric features, then one column per categorical feature.
+    return [FEATURE_MONOTONE.get(f, 0) for f in NUMERIC_FEATURES] + [0] * len(CATEGORICAL_FEATURES)
 
 
 def candidate_models(pos_weight: float) -> dict:
+    """name -> (estimator, scale numerics, needs balanced sample_weight, categorical encoding)."""
     return {
-        "Logistic Regression": (LogisticRegression(max_iter=3000, C=0.5, class_weight="balanced"), True, False),
+        "Logistic Regression": (LogisticRegression(max_iter=3000, C=0.5, class_weight="balanced"), True, False, "onehot"),
         "Decision Tree": (DecisionTreeClassifier(max_depth=7, min_samples_leaf=200, class_weight="balanced",
-                                                 random_state=RANDOM_STATE), False, False),
+                                                 random_state=RANDOM_STATE), False, False, "onehot"),
         "Random Forest": (RandomForestClassifier(n_estimators=300, max_depth=12, min_samples_leaf=40,
                                                  max_features="sqrt", class_weight="balanced_subsample",
-                                                 n_jobs=-1, random_state=RANDOM_STATE), False, False),
-        "XGBoost": (XGBClassifier(n_estimators=500, learning_rate=0.04, max_depth=4, subsample=0.8,
-                                  colsample_bytree=0.8, min_child_weight=20, reg_lambda=2.0,
-                                  scale_pos_weight=pos_weight, tree_method="hist", n_jobs=-1,
-                                  monotone_constraints=monotone_vector(),
-                                  eval_metric="logloss", random_state=RANDOM_STATE), False, False),
-        "KNN": (KNeighborsClassifier(n_neighbors=151, weights="uniform", n_jobs=-1), True, False),
+                                                 n_jobs=-1, random_state=RANDOM_STATE), False, False, "onehot"),
+        "XGBoost": (XGBClassifier(**XGB_TUNED, tree_method="hist", monotone_constraints=tuple(monotone_vector()),
+                                  eval_metric="logloss", n_jobs=-1, random_state=RANDOM_STATE), False, False, "target"),
+        "KNN": (KNeighborsClassifier(n_neighbors=151, weights="uniform", n_jobs=-1), True, False, "onehot"),
         "Gradient Boosting": (GradientBoostingClassifier(n_estimators=250, learning_rate=0.06, max_depth=3,
-                                                         subsample=0.8, random_state=RANDOM_STATE), False, True),
+                                                         subsample=0.8, random_state=RANDOM_STATE), False, True, "onehot"),
+        "LightGBM": (LGBMClassifier(**LGBM_TUNED, monotone_constraints=monotone_vector(), n_jobs=-1,
+                                    random_state=RANDOM_STATE, verbose=-1), False, False, "target"),
     }
 
 
-def build_pipeline(model, scale: bool) -> Pipeline:
-    return Pipeline([("pre", make_preprocessor(scale=scale)), ("model", model)])
+def build_pipeline(model, scale: bool, encoding: str = "onehot") -> Pipeline:
+    return Pipeline([("pre", make_preprocessor(scale=scale, encoding=encoding)), ("model", model)])
 
 
 def threshold_metrics(y, p, t: float) -> dict:
@@ -140,9 +140,9 @@ def main():
     skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
 
     results, fitted = {}, {}
-    for name, (model, scale, needs_sw) in candidate_models(pos_weight).items():
+    for name, (model, scale, needs_sw, encoding) in candidate_models(pos_weight).items():
         ts = time.time()
-        pipe = build_pipeline(model, scale)
+        pipe = build_pipeline(model, scale, encoding)
         params = {"model__sample_weight": compute_sample_weight("balanced", ytr[cv_idx])} if needs_sw else None
         cv = cross_validate(pipe, Xtr.iloc[cv_idx], ytr[cv_idx], cv=skf, n_jobs=1, params=params,
                             scoring={"roc_auc": "roc_auc", "pr_auc": "average_precision"})
@@ -173,13 +173,15 @@ def main():
         r = results[n]
         return (round((r["cv_roc_auc_mean"] + r["val_roc_auc"]) / 2, 3), -r["val_brier_calibrated"])
     best = max(results, key=score)
-    # Prefer the monotonic-constrained model when it is statistically indistinguishable from the best
+    # Prefer a monotonic-constrained model when it is statistically indistinguishable from the best
     # (within SELECTION_TOLERANCE AUC, about one CV standard deviation): coherent explanations matter in credit.
     mean_auc = {n: (r["cv_roc_auc_mean"] + r["val_roc_auc"]) / 2 for n, r in results.items()}
-    if best != CONSTRAINED_MODEL and mean_auc[best] - mean_auc[CONSTRAINED_MODEL] <= SELECTION_TOLERANCE:
-        print(f"{best} leads by {mean_auc[best] - mean_auc[CONSTRAINED_MODEL]:.4f} AUC (<= {SELECTION_TOLERANCE}); "
-              f"preferring monotonic-constrained {CONSTRAINED_MODEL}")
-        best = CONSTRAINED_MODEL
+    if best not in CONSTRAINED_MODELS:
+        alt = max(CONSTRAINED_MODELS, key=score)
+        if mean_auc[best] - mean_auc[alt] <= SELECTION_TOLERANCE:
+            print(f"{best} leads by {mean_auc[best] - mean_auc[alt]:.4f} AUC (<= {SELECTION_TOLERANCE}); "
+                  f"preferring monotonic-constrained {alt}")
+            best = alt
     print(f"selected: {best}")
 
     # ------------------------------------------------------------- final test evaluation
@@ -295,7 +297,7 @@ def main():
     fig.savefig(FIG_DIR / "confusion_matrix.png", dpi=130)
     plt.close(fig)
 
-    fig, ax = plt.subplots(figsize=(8, 6))
+    fig, ax = plt.subplots(figsize=(8, 11))
     gi = global_imp.rename(index=FEATURE_LABELS)[::-1]
     ax.barh(gi.index, gi.values, color="#1f4e79")
     ax.set(title=f"Global feature importance - mean |SHAP| ({best})", xlabel="Mean absolute contribution (log-odds)")
@@ -325,14 +327,14 @@ def main():
         dataset="LendingClub accepted loans 2007-2018Q4 (Kaggle: wordsforthewise/lending-club)",
         n_train=int(len(ytr)), n_valid=int(len(yva)), n_test=int(len(yte)),
         n_eligible=None, default_rate=float(y.mean()), features=MODEL_FEATURES, random_state=RANDOM_STATE,
-        calibration="sigmoid (Platt) on validation set",
+        calibration="sigmoid (Platt) on validation set", feature_set="v2 (core + extended bureau features)",
     )
     bundle = dict(pipeline=best_pipe, calibrated=best_cal, meta=meta, stats=stats, calibration_bins=bins,
                   background=bg, global_importance=global_imp.to_dict())
     joblib.dump(bundle, MODEL_DIR / "model.joblib", compress=3)
     metrics = dict(meta=meta, selection_rule="highest mean(CV ROC-AUC, validation ROC-AUC) rounded to 3dp, ties "
-                   "broken by lower calibrated validation Brier score; the monotonic-constrained XGBoost is preferred "
-                   f"if it is within {SELECTION_TOLERANCE} AUC of the leader (about one CV standard deviation), "
+                   "broken by lower calibrated validation Brier score; a monotonic-constrained model (LightGBM or XGBoost) is "
+                   f"preferred if it is within {SELECTION_TOLERANCE} AUC of the leader (about one CV standard deviation), "
                    "because its explanations are guaranteed to move in the economically expected direction",
                    comparison=results, test=test_eval, best=best, test_auc_95ci=auc_ci,
                    test_brier_uncalibrated=raw_brier, policy_threshold=t_policy, calibration_bins=bins,
@@ -360,7 +362,7 @@ def write_report(m: dict) -> None:
     ]
     for name, r in m["comparison"].items():
         te = m["test"][name]
-        mark = (" **(selected)**" if name == best else "") + (" (monotonic)" if name == CONSTRAINED_MODEL else "")
+        mark = (" **(selected)**" if name == best else "") + (" (monotonic)" if name in CONSTRAINED_MODELS else "")
         lines.append(f"| {name}{mark} | {r['cv_roc_auc_mean']:.4f} ± {r['cv_roc_auc_std']:.4f} | "
                      f"{r['cv_pr_auc_mean']:.4f} | {r['train_roc_auc']:.4f} | {r['val_roc_auc']:.4f} | "
                      f"{r['generalization_gap']:+.4f} | {r['val_brier_uncalibrated']:.4f} → {r['val_brier_calibrated']:.4f} | "
@@ -419,6 +421,9 @@ def write_report(m: dict) -> None:
               "- Only approved-and-funded loans have outcomes (reject inference / selection bias).",
               "- Interest rate is the most influential input; LendingClub priced loans from its own grade, so the rate "
               "partly encodes the lender's risk view. Remove it and retrain if rates are set after the risk assessment.",
+              "- Extended bureau fields (delinquency recency, accounts opened, card utilisation, total limits) exist "
+              "only for loans issued from 2012; applicants who do not supply them are scored like the ~10% of "
+              "training loans without that report (observed default rate 15.5% vs 14.8%).",
               "- Inputs such as savings, bank balance, monthly expenses, dependents and employment type are not in the "
               "training data, so they are used only in the rule-based affordability policy, never by the model.",
               "- This is an educational decision-support prototype; outputs are recommendations, not lending decisions."]

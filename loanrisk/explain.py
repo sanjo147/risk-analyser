@@ -7,6 +7,8 @@ historical data, not proof that the feature causes default.
 """
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import shap
@@ -14,7 +16,7 @@ import shap
 from .preprocess import as_frame, transformed_to_original
 from .schema import FEATURE_LABELS, MODEL_FEATURES
 
-TREE_TYPES = ("XGBClassifier", "RandomForestClassifier", "DecisionTreeClassifier",
+TREE_TYPES = ("XGBClassifier", "LGBMClassifier", "RandomForestClassifier", "DecisionTreeClassifier",
               "GradientBoostingClassifier")
 
 
@@ -39,9 +41,13 @@ class ModelExplainer:
         """Per-applicant contribution of each original model feature (log-odds units)."""
         Xt = as_frame(self.pre, X)
         if self.kind in TREE_TYPES or self.kind == "LogisticRegression":
-            sv = self.explainer.shap_values(Xt)
+            with warnings.catch_warnings():  # LightGBM binary output arrives as one array per class (handled below)
+                warnings.filterwarnings("ignore", message="LightGBM binary classifier")
+                sv = self.explainer.shap_values(Xt)
         else:
             sv = self.explainer(Xt.values).values
+        if isinstance(sv, list):  # older SHAP returns one array per class
+            sv = sv[-1]
         sv = np.asarray(sv)
         if sv.ndim == 3:  # (n, features, classes)
             sv = sv[:, :, 1]
@@ -50,20 +56,44 @@ class ModelExplainer:
 
 
 # ----------------------------------------------------------------------------- language
+_PCT = {"dti_ratio", "credit_utilization", "interest_rate", "bankcard_utilization", "pct_accounts_never_delinquent",
+        "post_loan_dti"}
+_X_INCOME = {"loan_to_income", "debt_to_annual_income", "total_balance_to_income", "credit_limit_to_income"}
+_MONTHS = {"months_since_last_delinquency", "months_since_last_public_record", "months_since_recent_inquiry",
+           "loan_tenure_months"}
+_FLAGS = {"recent_delinquency_12m", "any_delinquency_2y_and_utilization_high", "never_delinquent_flag",
+          "no_public_record_flag", "employment_years_missing", "dti_missing", "utilization_missing",
+          "bureau_detail_missing"}
+
+
 def _fmt_value(feature: str, v, raw: dict) -> str:
+    if feature in _FLAGS:
+        return "yes" if v == 1 else "no"
     if v is None or (isinstance(v, float) and np.isnan(v)):
+        if feature == "months_since_last_delinquency":
+            return "none on record"
+        if feature == "months_since_last_public_record":
+            return "none on file"
         return "not provided"
-    if feature in ("dti_ratio", "credit_utilization", "interest_rate"):
+    if feature in _PCT:
         return f"{v:.1f}%"
-    if feature in ("loan_to_income", "debt_to_annual_income"):
+    if feature in _X_INCOME:
         return f"{v:.2f}x annual income"
     if feature == "emi_to_income":
         return f"{v * 100:.1f}% of monthly income"
     if feature in ("credit_history_years", "employment_years"):
         return f"{v:.1f} years"
-    if feature == "loan_tenure_months":
+    if feature in _MONTHS:
         return f"{v:.0f} months"
-    if feature in ("residential_status", "loan_purpose"):
+    if feature == "loan_to_credit_limit":
+        return f"{v:.2f}x total credit limit"
+    if feature == "revolving_headroom_to_loan":
+        return f"{v:.2f}x the loan amount"
+    if feature == "inquiry_velocity":
+        return f"{v:.2f} per year"
+    if feature == "account_opening_velocity":
+        return f"{v:.2f} new per active account"
+    if feature in ("residential_status", "loan_purpose", "income_verification"):
         return str(v).replace("_", " ")
     if isinstance(v, (int, float, np.floating)):
         return f"{v:.0f}"
@@ -106,6 +136,21 @@ SUGGESTIONS = {
     "employment_years": "Longer continuous employment improves stability; consider applying after more tenure.",
     "loan_tenure_months": "Longer tenures carry more uncertainty; a shorter tenure (if affordable) lowers risk.",
     "active_loans": "Consolidate or close some active credit lines.",
+    "post_loan_dti": "Lower total debt service after this loan: smaller amount, longer tenure or prepay existing EMIs.",
+    "accounts_opened_24m": "Avoid opening new credit accounts before applying; rapid account opening signals stress.",
+    "account_opening_velocity": "Avoid opening new credit accounts before applying; rapid account opening signals stress.",
+    "bankcard_utilization": "Pay credit-card balances down well below their limits.",
+    "months_since_last_delinquency": "A recent late payment weighs heavily; a longer clean record reduces risk.",
+    "recent_delinquency_12m": "A recent late payment weighs heavily; a longer clean record reduces risk.",
+    "serious_delinquencies_24m": "Regularise any account that is 90+ days overdue and keep it current.",
+    "accounts_ever_120dpd": "Severe past delinquencies take time to age; maintain a clean record going forward.",
+    "pct_accounts_never_delinquent": "Keep every account current to raise the share of accounts with a clean history.",
+    "inquiry_velocity": "Space out credit applications; many enquiries relative to history signal credit hunger.",
+    "months_since_recent_inquiry": "Space out credit applications; many enquiries relative to history signal credit hunger.",
+    "collections_12m": "Settle accounts in collection and obtain closure letters.",
+    "income_verification": "Provide documents (salary slips, bank statements, ITR) so the income can be verified.",
+    "bureau_detail_missing": "Supply the full credit-bureau report so the assessment can use it.",
+    "loan_to_credit_limit": "A loan that is large relative to the existing credit limits is riskier; consider a smaller amount.",
 }
 
 
@@ -171,6 +216,15 @@ def financial_indicators(row: pd.Series) -> tuple[list[str], list[str]]:
             neg.append(f"Short credit history ({ch:.1f} years).")
     if pd.notna(row.get("existing_emi")) and row["existing_emi"] > 0:
         neg.append("Has existing loan obligations.")
+    sd = row.get("serious_delinquencies_24m")
+    if pd.notna(sd) and sd > 0:
+        neg.append(f"{sd:.0f} account(s) 90+ days past due in the last 24 months.")
+    ao = row.get("accounts_opened_24m")
+    if pd.notna(ao) and ao >= 8:
+        neg.append(f"{ao:.0f} new credit accounts opened in the last 24 months.")
+    iv = row.get("income_verification")
+    if isinstance(iv, str) and iv != "Not Verified":
+        pos.append(f"Income {iv.lower()}.")
     di = row.get("disposable_income")
     if pd.notna(di):
         if di < 0:

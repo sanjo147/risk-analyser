@@ -43,18 +43,26 @@ post-origination column. Details and reasoning: [DATASET.md](DATASET.md).
 * No post-origination variables, no lender grade.
 
 ## 5. Class imbalance
-Defaults are ~15 %. Models are trained with class weighting (`class_weight="balanced"`, `scale_pos_weight` for
-XGBoost, balanced sample weights for Gradient Boosting; KNN has no weighting option). Weighting inflates raw
-probabilities, so every model is **re-calibrated** on the validation set; the calibrated Brier score and the
-calibration curve confirm that the published probabilities match observed default rates. Threshold-dependent
-metrics are reported at the policy threshold, not only at 0.5.
+Defaults are ~15 %. Logistic Regression, Decision Tree and Random Forest use class weighting
+(`class_weight="balanced"`), Gradient Boosting balanced sample weights; KNN has no weighting option. The upgrade
+experiment showed that for the boosted models (XGBoost, LightGBM) `scale_pos_weight` gave no gain once
+probabilities were calibrated, so they are trained unweighted. Every model is **re-calibrated** (sigmoid) on the
+validation set; the calibrated Brier score and the calibration curve confirm that the published probabilities match
+observed default rates. Threshold-dependent metrics are reported at the policy threshold, not only at 0.5.
 
 ## 6. Models compared
-Logistic Regression, Decision Tree, Random Forest, XGBoost, KNN, Gradient Boosting - each with 5-fold stratified
-CV (ROC-AUC, PR-AUC), train AUC (to measure over-fitting), validation AUC, and raw vs calibrated Brier score.
-XGBoost is trained with **monotonic constraints** (standard in credit scoring): higher credit score and longer credit history can only lower risk; higher interest rate, tenure, DTI, loan-to-income, EMI-to-income, utilisation, delinquencies, enquiries, defaults and bankruptcies can only raise it. This prevents counter-intuitive effects caused by correlated features and keeps explanations coherent.
-The selection rule (in `train.py`) uses only CV and validation results. Test results for all six are reported
-for transparency. See [../reports/MODEL_EVALUATION.md](../reports/MODEL_EVALUATION.md).
+Logistic Regression, Decision Tree, Random Forest, XGBoost, KNN, Gradient Boosting and LightGBM - each with 5-fold
+stratified CV (ROC-AUC, PR-AUC), train AUC (to measure over-fitting), validation AUC, and raw vs calibrated Brier
+score. XGBoost and LightGBM use hyper-parameters tuned with Optuna in `python -m loanrisk.experiment`, keep missing
+values as missing (native NaN handling), target-encode categoricals out-of-fold, and are trained with **monotonic
+constraints** (standard in credit scoring): higher credit score, longer credit history and more time since the last
+delinquency can only lower risk; higher interest rate, tenure, DTI, post-loan DTI, loan-to-income, EMI-to-income,
+utilisation, delinquencies, enquiries, new accounts, defaults and bankruptcies can only raise it. This prevents
+counter-intuitive effects caused by correlated features and keeps explanations coherent.
+The selection rule (in `train.py`) uses only CV and validation results. Test results for all seven are reported
+for transparency. See [../reports/MODEL_EVALUATION.md](../reports/MODEL_EVALUATION.md) and, for the v1 → v2
+upgrade (feature ablation, tuning, calibration choice, ensemble, cost-sensitive tiers),
+[../reports/EXPERIMENT_RESULTS.md](../reports/EXPERIMENT_RESULTS.md).
 
 ## 7. From probability to recommendation
 1. **Model prediction** - calibrated probability of default, 0-100 %.

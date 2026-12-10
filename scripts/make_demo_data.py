@@ -90,7 +90,51 @@ R = [
      35000, 10000, 3, 200000, 600000, 780, 11, 0, 0, 0, 20, 30000, 20, 300000, 36, 10.0, "car", None),
 ]
 
+BUREAU_COLS = ["Income verification", "Months since last delinquency (30+ days late)",
+               "Months since last public record / default", "Months since most recent credit inquiry",
+               "Accounts opened in last 24 months", "Credit-card utilization (%)", "Accounts never delinquent (%)",
+               "Accounts 90+ days past due in last 24 months", "Accounts ever 120+ days past due",
+               "Collections in last 12 months", "Total credit limit (all accounts)",
+               "Total current balance (all accounts)", "Revolving credit limit (cards / overdraft)"]
+# Personas supplied WITHOUT an extended bureau report (shows the "not provided" path).
+NO_BUREAU = {"DEMO005", "DEMO010", "DEMO026", "DEMO027"}
+
+
+def _n(v):
+    try:
+        return float(str(v).replace("₹", "").replace(",", "").replace("%", "").split()[0])
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def bureau_for(r: pd.Series) -> list:
+    """Bureau values consistent with each persona's core credit data (deterministic, hand-tuned rules)."""
+    if r["Applicant ID"] in NO_BUREAU:
+        return [None] * len(BUREAU_COLS)
+    score, delayed, defaults = _n(r["Credit Score"]) or 700, _n(r["Delayed Payments (2 yrs)"]) or 0,         _n(r["Previous Defaults"]) or 0
+    inq, util = _n(r["Credit Inquiries (6 months)"]) or 0, _n(r["Credit Utilization (%)"]) or 30
+    income, debt = _n(r["Monthly Income"]) or 50000, _n(r["Outstanding Debt"]) or 0
+    good = score >= 740 and delayed == 0
+    limit = round(income * 12 * (2.6 if r["Residential Status"] == "Mortgaged" else 1.4), -3)
+    return [
+        "Verified" if good else ("Source Verified" if score >= 700 else "Not Verified"),
+        6 if delayed else (None if good else 40),
+        18 if defaults else None,
+        1 if inq >= 3 else (3 if inq else 14),
+        int(2 + inq + (3 if util > 70 else 0)),
+        min(util + 6, 120),
+        100 if good else max(60, 95 - 8 * delayed - 10 * defaults),
+        int(delayed >= 2),
+        int(defaults >= 1),
+        int(defaults >= 2),
+        limit,
+        round(limit * (0.25 if good else 0.6), -3),
+        round(debt / max(util / 100, 0.05), -3),
+    ]
+
+
 df = pd.DataFrame(R, columns=COLS)
+df = pd.concat([df, pd.DataFrame([bureau_for(r) for _, r in df.iterrows()], columns=BUREAU_COLS)], axis=1)
 SAMPLE_DIR.mkdir(parents=True, exist_ok=True)
 df.to_excel(SAMPLE_DIR / "demo_applicants.xlsx", index=False)
 df.to_csv(SAMPLE_DIR / "demo_applicants.csv", index=False, encoding="utf-8-sig")

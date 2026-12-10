@@ -29,6 +29,7 @@ OOD_RULES = {
     "emi_to_income": "high", "debt_to_annual_income": "high", "credit_utilization": "high",
     "delayed_payments_2y": "high", "recent_inquiries": "high", "previous_defaults": "high",
     "bankruptcies": "high", "credit_history_years": "low", "loan_tenure_months": "both",
+    "accounts_opened_24m": "high", "bankcard_utilization": "high", "post_loan_dti": "high",
 }
 CRITICAL_OOD = {"credit_score", "loan_to_income", "emi_to_income", "dti_ratio", "interest_rate"}
 
@@ -114,10 +115,11 @@ def assess(raw: pd.DataFrame, settings: dict | None = None, explain: bool = True
         b = _calibration_bin(p, bundle["calibration_bins"])
         width = b["ci_high"] - b["ci_low"]
         n_imp = int(row["n_imputed_features"])
+        no_bureau = int(row.get("n_bureau_fields", 0)) == 0
         if (set(ood) & CRITICAL_OOD) or n_imp >= 5:
             conf = "Low"
-        elif ood or n_imp >= 3 or width > 0.10:
-            conf = "Medium"
+        elif ood or n_imp >= 3 or width > 0.10 or no_bureau:
+            conf = "Medium"  # without the extended bureau report the model has less to go on
         else:
             conf = "High"
         # --- policy overlays (escalate only)
@@ -163,6 +165,7 @@ def assess(raw: pd.DataFrame, settings: dict | None = None, explain: bool = True
             increasing=inc, reducing=red, positive=pos, negative=neg, suggestions=suggestions_for(inc),
             contributions=(contrib.iloc[j].to_dict() if contrib is not None else {}),
             model_features=X.iloc[j].to_dict(), calibration_bin=b, imputed=n_imp, ood=ood,
+            bureau_supplied=not no_bureau,
             reason=_reason(cats[j], decision, p, inc, red, notes),
         )
     cols = ["default_probability", "risk_category", "model_band_decision", "recommendation", "policy_notes",

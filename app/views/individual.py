@@ -19,26 +19,37 @@ DEFAULTS = {  # illustrative starting values (editable)
     "credit_utilization": 28.0, "outstanding_debt": 40000.0, "credit_history_years": 9.0, "bankruptcies": 0,
     "mortgage_accounts": 0, "loan_amount": 500000.0, "loan_tenure_months": 36, "interest_rate": 12.5,
     "loan_purpose": "home_improvement", "expected_emi": None, "dti_ratio": None,
+    # extended bureau report (optional)
+    "income_verification": "Source Verified", "months_since_recent_inquiry": 4, "accounts_opened_24m": 3,
+    "bankcard_utilization": 30.0, "pct_accounts_never_delinquent": 100.0, "serious_delinquencies_24m": 0,
+    "accounts_ever_120dpd": 0, "collections_12m": 0, "total_credit_limit": 900000.0,
+    "total_current_balance": 250000.0, "revolving_credit_limit": 200000.0,
 }
-GROUPS = ["Personal", "Employment", "Financial", "Credit", "Loan"]
+GROUPS = ["Personal", "Employment", "Financial", "Credit", "Bureau", "Loan"]
+TAB_NAMES = {"Bureau": "Credit bureau (optional)"}
+NOT_PROVIDED = "(not provided)"
 
 values = {}
 with st.form("applicant"):
-    tabs = st.tabs([f"{g} information" for g in GROUPS])
+    st.caption("The **Credit bureau** tab is optional: fill it from the applicant's bureau report (e.g. CIBIL) "
+               "for a more accurate estimate.")
+    tabs = st.tabs([TAB_NAMES.get(g, f"{g} information") for g in GROUPS])
     for tab, g in zip(tabs, GROUPS):
         with tab:
             cols = st.columns(3)
             for i, f in enumerate([f for f in FIELDS if f.group == g]):
-                label = ("★ " if f.critical else "") + f.label + (f" ({f.unit})" if f.unit and f.unit != "currency" else "")
+                unit_txt = f" ({f.unit})" if f.unit and f.unit != "currency" and f"({f.unit})" not in f.label else ""
+                label = ("★ " if f.critical else "") + f.label + unit_txt
                 if f.unit == "currency":
                     label += f" ({common.settings()['currency_symbol']})"
                 help_ = f.help or ("Used by the model." if f.used_by_model else "Not used by the model.")
                 col = cols[i % 3]
                 d = DEFAULTS.get(f.name)
                 if f.kind == "cat":
-                    opts = list(f.choices)
-                    values[f.name] = col.selectbox(label, opts, index=opts.index(d) if d in opts else 0, help=help_,
-                                                   format_func=lambda x: x.replace("_", " ").capitalize())
+                    opts = ([NOT_PROVIDED] if f.group == "Bureau" else []) + list(f.choices)
+                    v = col.selectbox(label, opts, index=opts.index(d) if d in opts else 0, help=help_,
+                                      format_func=lambda x: x if x == NOT_PROVIDED else x.replace("_", " ").capitalize())
+                    values[f.name] = None if v == NOT_PROVIDED else v
                 elif f.kind == "text":
                     values[f.name] = col.text_input(label, value=d or "", help=help_)
                 else:

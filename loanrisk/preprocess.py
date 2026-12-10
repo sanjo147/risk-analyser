@@ -7,7 +7,8 @@ from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.model_selection import StratifiedKFold
+from sklearn.preprocessing import OneHotEncoder, StandardScaler, TargetEncoder
 
 from .schema import CATEGORICAL_FEATURES, NUMERIC_FEATURES
 
@@ -34,7 +35,21 @@ class QuantileClipper(BaseEstimator, TransformerMixin):
         return np.asarray(input_features)
 
 
-def make_preprocessor(scale: bool = True) -> ColumnTransformer:
+def make_preprocessor(scale: bool = True, encoding: str = "onehot") -> ColumnTransformer:
+    """Fitted on training data only (inside each CV fold when cross-validating).
+
+    encoding="onehot": winsorise -> median-impute (-> scale) numerics, most-frequent-impute + one-hot categoricals.
+                       Used by models that cannot take missing values (logistic regression, KNN, sklearn trees).
+    encoding="target": winsorise numerics but keep NaN (gradient-boosted trees route missing values natively, so
+                       "not on file" stays distinguishable from a typical value); categoricals are target-encoded
+                       out-of-fold (`TargetEncoder.fit_transform` cross-fits on the training rows).
+    """
+    if encoding == "target":
+        cat = TargetEncoder(target_type="binary", cv=StratifiedKFold(5, shuffle=True, random_state=42))
+        return ColumnTransformer(
+            [("num", QuantileClipper(), NUMERIC_FEATURES), ("cat", cat, CATEGORICAL_FEATURES)],
+            verbose_feature_names_out=False,
+        )
     num_steps = [("clip", QuantileClipper()), ("impute", SimpleImputer(strategy="median"))]
     if scale:
         num_steps.append(("scale", StandardScaler()))
@@ -53,9 +68,9 @@ def transformed_to_original(pre: ColumnTransformer) -> list[str]:
     names = list(pre.get_feature_names_out())
     out = []
     for n in names:
-        if n in NUMERIC_FEATURES:
+        if n in NUMERIC_FEATURES or n in CATEGORICAL_FEATURES:  # numeric, or a target-encoded categorical
             out.append(n)
-        else:
+        else:  # one-hot column "<feature>_<level>"
             out.append(next(c for c in CATEGORICAL_FEATURES if n.startswith(c + "_")))
     return out
 

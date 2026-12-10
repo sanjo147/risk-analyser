@@ -80,9 +80,14 @@ if dups:
 if missing_crit:
     st.error("Critical fields are not mapped: " + ", ".join(missing_crit) + ". Rows cannot be scored without them.")
     st.stop()
-unmapped_model = [f.label for f in FIELDS if f.used_by_model and f.name not in targets and not f.critical]
+unmapped_model = [f.label for f in FIELDS if f.used_by_model and f.name not in targets and not f.critical
+                  and f.group != "Bureau"]
 if unmapped_model:
     st.info("Optional model inputs not present (filled with typical values; lowers confidence): " + ", ".join(unmapped_model))
+unmapped_bureau = [f.label for f in FIELDS if f.group == "Bureau" and f.name not in targets]
+if unmapped_bureau:
+    st.caption("Extended credit-bureau fields not in this file (optional - the model uses them when present): "
+               + ", ".join(unmapped_bureau))
 
 mapped = apply_mapping(df, mapping)
 clean, issues = clean_applicants(mapped)

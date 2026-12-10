@@ -8,8 +8,14 @@ reject) and explains why. It supports a single applicant entered in a form and b
 > estimates, and recommendations follow an illustrative, configurable policy. They are **not** lending decisions.
 
 ## Features
-* Six algorithms compared (Logistic Regression, Decision Tree, Random Forest, XGBoost, KNN, Gradient Boosting)
-  using stratified 5-fold CV, a validation set for calibration/selection and a held-out test set.
+* Seven algorithms compared (Logistic Regression, Decision Tree, Random Forest, XGBoost, KNN, Gradient Boosting,
+  LightGBM) using stratified 5-fold CV, a validation set for calibration/selection and a held-out test set.
+  The selected tuned, monotonic LightGBM scores test ROC-AUC 0.694 / PR-AUC 0.275 (v1: 0.685 / 0.263).
+* 44 features: affordability ratios plus optional credit-bureau attributes (delinquency recency, new-account
+  velocity, card utilisation, total limits), recency flags and missing-value indicators.
+* Leak-free upgrade experiment (`python -m loanrisk.experiment`): out-of-fold target encoding, Optuna tuning of
+  XGBoost / LightGBM / CatBoost, weighting vs. calibration, ensemble, a cost-sensitive 3-tier policy optimiser.
+* Five synthetic sample datasets on the home page (assess, preview, download).
 * Calibrated probabilities (Brier score, calibration curve) and per-applicant confidence.
 * Configurable risk bands, decision policy and rule-based policy overlays, with each band checked against real
   historical default rates.
@@ -24,7 +30,10 @@ loanrisk/            core package
   schema.py          applicant fields, model features, aliases, protected attributes
   features.py        column mapping, validation/cleaning, feature engineering (shared by train + inference)
   data_prep.py       LendingClub raw file -> canonical training table
-  preprocess.py      sklearn preprocessing pipeline (winsorise, impute, scale, one-hot)
+  preprocess.py      sklearn preprocessing (winsorise; impute+scale+one-hot, or NaN-aware + OOF target encoding)
+  experiment.py      leak-free upgrade experiment (Optuna, LightGBM/CatBoost, calibration, ensemble)
+  policy_optimizer.py  cost-sensitive approve / review / decline thresholds
+  samples.py         catalogue of the five sample datasets
   train.py           model comparison, calibration, evaluation, fairness audit, figures, report
   predictor.py       assessment engine (prediction -> band -> policy -> explanation)
   explain.py         SHAP + business-language explanations, indicators, suggestions
@@ -34,11 +43,12 @@ loanrisk/            core package
   config.py          paths and editable settings (config/settings.json)
 app/                 Streamlit UI (streamlit_app.py + views/)
 api/main.py          FastAPI service
-scripts/make_sample_data.py   synthetic test applicants
+scripts/make_sample_data.py   synthetic test applicants (mixed, prime, subprime, first-time)
+scripts/make_demo_data.py     30 hand-written scenario personas
 data/sample/         synthetic sample files for testing
 data/processed/      prepared training table (150k loans)
 models/              trained model, metrics.json, test-set predictions
-reports/             MODEL_EVALUATION.md + figures
+reports/             MODEL_EVALUATION.md, EXPERIMENT_RESULTS.md + figures
 docs/                DATASET.md, ML_WORKFLOW.md
 tests/               end-to-end tests
 ```
@@ -57,7 +67,7 @@ The trained model is already in `models/`. Start the app:
 ```powershell
 streamlit run app/streamlit_app.py
 ```
-Open http://localhost:8501, then e.g. **Home Dashboard → "Assess the bundled synthetic sample dataset"**, or upload
+Open http://localhost:8501, then e.g. **Home Dashboard → pick a sample dataset → "Assess this dataset"**, or upload
 `data/sample/sample_applicants.xlsx` on **Upload Customer Dataset**.
 
 REST API (optional):

@@ -51,14 +51,15 @@ from .config import FIG_DIR, MODEL_DIR, PROCESSED_DIR, RANDOM_STATE, REPORT_DIR 
 from .feature_engineering import (  # noqa: E402
     ENH_CATEGORICAL, ENH_MONOTONE, ENH_NUMERIC, HIGH_CARDINALITY, build_enhanced_features,
 )
-from .features import build_model_features  # noqa: E402
+from .features import build_base_features  # noqa: E402
 from .policy_optimizer import (  # noqa: E402
     CostModel, binary_cost_threshold, optimise_tiers, threshold_for_fnr, tier_outcomes,
 )
-from .schema import CATEGORICAL_FEATURES, NUMERIC_FEATURES  # noqa: E402
+from .schema import BASE_CATEGORICAL_FEATURES, BASE_NUMERIC_FEATURES  # noqa: E402
 from .train import split_indices, threshold_metrics  # noqa: E402
 
 EXP_DIR = MODEL_DIR / "experiment"
+BASELINE_MODEL = MODEL_DIR / "baseline_v1" / "model.joblib"
 N_JOBS = 8
 MAX_TREES = 2000
 ES_ROUNDS = 100
@@ -310,7 +311,7 @@ def main():
     y = data["default"].values.astype(int)
     idx_train, idx_val, idx_test = split_indices(y)
     X_all = build_enhanced_features(data, include_high_cardinality=True)
-    X_base = build_model_features(data)
+    X_base = build_base_features(data)
     pos_weight = float((y[idx_train] == 0).sum() / (y[idx_train] == 1).sum())
     tune_rows, _ = train_test_split(idx_train, train_size=min(args.tune_rows, len(idx_train) - 1),
                                     stratify=y[idx_train], random_state=RANDOM_STATE)
@@ -326,8 +327,8 @@ def main():
     prod = dict(learning_rate=0.04, max_depth=4, subsample=0.8, colsample_bytree=0.8, min_child_weight=20,
                 reg_lambda=2.0)
     ablations = {
-        "Baseline features, one-hot (production setup)": (X_base, NUMERIC_FEATURES, CATEGORICAL_FEATURES, "onehot", True),
-        "Baseline features, OOF target encoding": (X_base, NUMERIC_FEATURES, CATEGORICAL_FEATURES, "target", True),
+        "Baseline features, one-hot (production setup)": (X_base, BASE_NUMERIC_FEATURES, BASE_CATEGORICAL_FEATURES, "onehot", True),
+        "Baseline features, OOF target encoding": (X_base, BASE_NUMERIC_FEATURES, BASE_CATEGORICAL_FEATURES, "target", True),
         "Enhanced features, OOF target encoding": (X_all, ENH_NUMERIC, ENH_CATEGORICAL, "target", True),
         "Enhanced features, no monotonic constraints": (X_all, ENH_NUMERIC, ENH_CATEGORICAL, "target", False),
         "Enhanced + job title (high-cardinality OOF TE)": (X_all, ENH_NUMERIC, ENH_CATEGORICAL + HIGH_CARDINALITY,
@@ -401,7 +402,7 @@ def main():
     log(f"selected (validation rule): {selected}")
 
     # 8) production baseline on the same validation / test rows ----------------------------------------------
-    bundle = joblib.load(MODEL_DIR / "model.joblib")
+    bundle = joblib.load(BASELINE_MODEL)  # frozen v1 production model
     base_val = bundle["calibrated"].predict_proba(X_base.iloc[idx_val])[:, 1]
     base_test = bundle["calibrated"].predict_proba(X_base.iloc[idx_test])[:, 1]
     validation["Production baseline (XGBoost, monotonic)"] = prob_metrics(yv, base_val)

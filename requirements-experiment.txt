@@ -1,6 +1,5 @@
 # Extra packages for the model-upgrade experiment (python -m loanrisk.experiment).
 # Not needed to run the app, so they are kept out of requirements.txt to keep deployments small.
 -r requirements.txt
-lightgbm==4.7.0
 catboost==1.2.10
 optuna==5.1.0

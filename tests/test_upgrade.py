@@ -94,3 +94,44 @@ def test_fnr_threshold_and_bayes_cutoff():
     t = threshold_for_fnr(y, p, 0.35)
     assert ((p < t) & (y == 1)).sum() / (y == 1).sum() <= 0.35
     assert binary_cost_threshold(CostModel(cost_fn=5)) == pytest.approx(1 / 6)
+
+
+# ------------------------------------------------------------------ v2 production behaviour
+def test_blank_delinquency_with_recent_late_payments_is_not_never_delinquent():
+    from loanrisk.features import build_model_features
+    df = pd.DataFrame([dict(monthly_income=50000, loan_amount=200000, expected_emi=7000, delayed_payments_2y=2,
+                            months_since_last_delinquency=np.nan),
+                       dict(monthly_income=50000, loan_amount=200000, expected_emi=7000, delayed_payments_2y=0,
+                            months_since_last_delinquency=np.nan)])
+    X = build_model_features(df)
+    assert X["months_since_last_delinquency"].tolist()[0] == 12.0
+    assert X["never_delinquent_flag"].tolist() == [0.0, 1.0]
+
+
+def test_income_verification_is_normalised():
+    from loanrisk.features import clean_applicants
+    raw = pd.DataFrame(dict(applicant_id=["a", "b", "c", "d"], income_verification=["verified", "Source verified",
+                                                                                    "no", None]))
+    clean, _ = clean_applicants(raw)
+    assert clean["income_verification"].tolist()[:3] == ["Verified", "Source Verified", "Not Verified"]
+    assert pd.isna(clean["income_verification"].iloc[3])
+
+
+def test_missing_bureau_report_is_flagged_and_caps_confidence():
+    from loanrisk.predictor import assess
+    base = dict(applicant_id="B1", monthly_income=60000, credit_score=780, loan_amount=150000, loan_tenure_months=36,
+                interest_rate=10.5, existing_emi=0, credit_utilization=15, credit_history_years=12,
+                employment_years=8, residential_status="Owned", loan_purpose="car", delayed_payments_2y=0,
+                previous_defaults=0, recent_inquiries=0, active_loans=3, previous_loans=8, outstanding_debt=20000,
+                dti_ratio=8, bankruptcies=0, mortgage_accounts=0)
+    res, issues, details = assess(pd.DataFrame([base]))
+    assert issues["message"].str.contains("Extended credit-bureau data not provided").any()
+    assert res["confidence"].iloc[0] in ("Medium", "Low")
+    assert details["B1"]["bureau_supplied"] is False
+    with_bureau = dict(base, applicant_id="B2", income_verification="Verified", accounts_opened_24m=1,
+                       bankcard_utilization=12, pct_accounts_never_delinquent=100, serious_delinquencies_24m=0,
+                       accounts_ever_120dpd=0, collections_12m=0, months_since_recent_inquiry=20,
+                       total_credit_limit=1500000, total_current_balance=300000, revolving_credit_limit=150000)
+    res2, issues2, details2 = assess(pd.DataFrame([with_bureau]))
+    assert not issues2["message"].str.contains("Extended credit-bureau").any()
+    assert details2["B2"]["bureau_supplied"] is True

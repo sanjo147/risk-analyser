@@ -96,11 +96,60 @@ def no_results_hint():
     st.info("No assessment loaded yet. Upload a dataset on **Upload Customer Dataset**, "
             "assess an applicant on **Individual Assessment**, or load the bundled sample below.")
     if st.button("Assess the bundled synthetic sample dataset (250 applicants)", type="primary"):
-        from loanrisk.config import SAMPLE_DIR
-        from loanrisk.features import apply_mapping, suggest_mapping
-        df = pd.read_csv(SAMPLE_DIR / "sample_applicants.csv")
-        run_assessment(apply_mapping(df, suggest_mapping(list(df.columns))), "sample_applicants.csv")
+        assess_sample("mixed")
         st.rerun()
+
+
+@st.cache_data(show_spinner=False)
+def _sample_files(key: str):
+    """Sample dataset plus ready-to-download CSV and Excel bytes (built once per dataset)."""
+    from loanrisk.samples import load_sample, to_excel_bytes
+    df = load_sample(key)
+    return df, df.to_csv(index=False).encode("utf-8-sig"), to_excel_bytes(df)
+
+
+def assess_sample(key: str):
+    from loanrisk.features import apply_mapping, suggest_mapping
+    from loanrisk.samples import SAMPLE_BY_KEY
+    df, _, _ = _sample_files(key)
+    run_assessment(apply_mapping(df, suggest_mapping(list(df.columns))), SAMPLE_BY_KEY[key].file)
+
+
+@st.dialog("Sample dataset preview", width="large", icon=":material/table_view:")
+def _preview_sample(key: str):
+    from loanrisk.samples import SAMPLE_BY_KEY
+    d = SAMPLE_BY_KEY[key]
+    df, _, _ = _sample_files(key)
+    st.subheader(d.title)
+    st.caption(f"{len(df):,} rows · {df.shape[1]} columns · file `{d.file}` · synthetic, not real people")
+    st.dataframe(df, hide_index=True, height=520, alt=f"All rows of the {d.title} sample dataset")
+
+
+def sample_gallery():
+    """Cards for the bundled sample datasets: assess, preview or download each one."""
+    from loanrisk.samples import SAMPLE_DATASETS
+    with st.grid("auto", min_column_width=260):
+        for d in SAMPLE_DATASETS:
+            df, csv_bytes, xlsx_bytes = _sample_files(d.key)
+            with st.container(border=True, height="stretch"):
+                st.markdown(f"**{d.icon} {d.title}**")
+                st.caption(f"{len(df):,} applicants · {df.shape[1]} columns")
+                st.markdown(d.description)
+                st.caption(f":material/insights: {d.expect}")
+                st.space("stretch")
+                if st.button("Assess this dataset", key=f"sample_assess_{d.key}", type="primary",
+                             icon=":material/play_arrow:", width="stretch"):
+                    assess_sample(d.key)
+                    st.rerun()
+                with st.container(horizontal=True, gap="small"):
+                    if st.button("View", key=f"sample_view_{d.key}", icon=":material/visibility:", width="stretch"):
+                        _preview_sample(d.key)
+                    st.download_button("CSV", csv_bytes, d.file, mime="text/csv", key=f"sample_csv_{d.key}",
+                                       icon=":material/download:", on_click="ignore", width="stretch")
+                    st.download_button("Excel", xlsx_bytes, d.file.replace(".csv", ".xlsx"),
+                                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                       key=f"sample_xlsx_{d.key}", icon=":material/download:", on_click="ignore",
+                                       width="stretch")
 
 
 def fmt_money(v) -> str:

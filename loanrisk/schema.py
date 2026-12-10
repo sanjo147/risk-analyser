@@ -33,6 +33,7 @@ class Field:
 RESIDENTIAL = ("Owned", "Mortgaged", "Rented", "Other")
 EMPLOYMENT_TYPES = ("Salaried", "Self-employed", "Business")
 MARITAL = ("Single", "Married", "Divorced", "Widowed", "Other")
+INCOME_VERIFICATION = ("Not Verified", "Source Verified", "Verified")
 LOAN_PURPOSES = (
     "debt_consolidation", "credit_card", "home_improvement", "major_purchase",
     "small_business", "car", "medical", "education", "house", "wedding",
@@ -108,6 +109,37 @@ FIELDS: list[Field] = [
           aliases=("pub_rec_bankruptcies",)),
     Field("mortgage_accounts", "Mortgage accounts", "Credit", "int", min=0, max=50, used_by_model=True,
           aliases=("mort_acc",)),
+    # D2. Extended credit-bureau report (optional; improves accuracy when supplied)
+    Field("income_verification", "Income verification", "Bureau", "cat", choices=INCOME_VERIFICATION,
+          used_by_model=True, help="Whether the stated income was checked: 'Source Verified' means confirmed with "
+          "the employer or bank statements.", aliases=("verification_status", "income_verified", "verification")),
+    Field("months_since_last_delinquency", "Months since last delinquency (30+ days late)", "Bureau", "int", "months",
+          min=0, max=240, used_by_model=True, help="Leave blank if the applicant has never been 30+ days late.",
+          aliases=("mths_since_last_delinq", "months_since_delinquency", "months_since_last_dpd")),
+    Field("months_since_last_public_record", "Months since last public record / default", "Bureau", "int", "months",
+          min=0, max=600, used_by_model=True, help="Leave blank if there is no public record or default on file.",
+          aliases=("mths_since_last_record", "months_since_last_default")),
+    Field("months_since_recent_inquiry", "Months since most recent credit inquiry", "Bureau", "int", "months",
+          min=0, max=120, used_by_model=True, aliases=("mths_since_recent_inq", "months_since_last_enquiry")),
+    Field("accounts_opened_24m", "Accounts opened in last 24 months", "Bureau", "int", min=0, max=100,
+          used_by_model=True, aliases=("acc_open_past_24mths", "new_accounts_24m", "accounts_opened_last_24_months")),
+    Field("bankcard_utilization", "Credit-card utilization (%)", "Bureau", "num", "%", min=0, max=200,
+          used_by_model=True, help="Card balances / card limits; credit utilization above also includes overdrafts.",
+          aliases=("bc_util", "card_utilization", "credit_card_utilization")),
+    Field("pct_accounts_never_delinquent", "Accounts never delinquent (%)", "Bureau", "num", "%", min=0, max=100,
+          used_by_model=True, aliases=("pct_tl_nvr_dlq", "percent_never_delinquent")),
+    Field("serious_delinquencies_24m", "Accounts 90+ days past due in last 24 months", "Bureau", "int", min=0, max=50,
+          used_by_model=True, aliases=("num_tl_90g_dpd_24m", "dpd90_24m")),
+    Field("accounts_ever_120dpd", "Accounts ever 120+ days past due", "Bureau", "int", min=0, max=50,
+          used_by_model=True, aliases=("num_accts_ever_120_pd", "dpd120_ever")),
+    Field("collections_12m", "Collections in last 12 months", "Bureau", "int", min=0, max=50, used_by_model=True,
+          aliases=("collections_12_mths_ex_med", "collections")),
+    Field("total_credit_limit", "Total credit limit (all accounts)", "Bureau", "num", "currency", min=0,
+          used_by_model=True, aliases=("tot_hi_cred_lim", "total_limit", "total_sanctioned_limit")),
+    Field("total_current_balance", "Total current balance (all accounts)", "Bureau", "num", "currency", min=0,
+          used_by_model=True, aliases=("tot_cur_bal", "total_balance", "total_outstanding")),
+    Field("revolving_credit_limit", "Revolving credit limit (cards / overdraft)", "Bureau", "num", "currency", min=0,
+          used_by_model=True, aliases=("total_rev_hi_lim", "card_limit", "revolving_limit")),
     # E. Loan
     Field("loan_amount", "Loan amount requested", "Loan", "num", "currency", min=1,
           used_by_model=True, critical=True, aliases=("loan_amnt", "amount", "requested_amount", "requested_loan", "amt_requested", "loan_amt", "sanction_amount")),
@@ -124,6 +156,7 @@ FIELDS: list[Field] = [
 
 FIELD_MAP = {f.name: f for f in FIELDS}
 CRITICAL_FIELDS = [f.name for f in FIELDS if f.critical]
+BUREAU_FIELDS = [f.name for f in FIELDS if f.group == "Bureau"]
 
 # Protected / sensitive attributes that must never enter the model.
 PROHIBITED_FEATURES = {
@@ -134,14 +167,45 @@ PROHIBITED_FEATURES = {
 # --------------------------------------------------------------------------------------
 # Model feature matrix (output of features.build_model_features)
 # --------------------------------------------------------------------------------------
-NUMERIC_FEATURES = [
+# Original (v1) feature set - kept for the baseline comparison in loanrisk.experiment.
+BASE_NUMERIC_FEATURES = [
     "credit_score", "interest_rate", "loan_tenure_months", "dti_ratio",
     "loan_to_income", "emi_to_income", "debt_to_annual_income", "credit_utilization",
     "credit_history_years", "employment_years", "delayed_payments_2y", "recent_inquiries",
     "active_loans", "previous_loans", "previous_defaults", "bankruptcies", "mortgage_accounts",
 ]
-CATEGORICAL_FEATURES = ["residential_status", "loan_purpose"]
+BASE_CATEGORICAL_FEATURES = ["residential_status", "loan_purpose"]
+
+# v2 additions (selected by the leak-free experiment, see reports/EXPERIMENT_RESULTS.md)
+EXTRA_NUMERIC_FEATURES = [
+    # bureau attributes
+    "months_since_last_delinquency", "months_since_last_public_record", "months_since_recent_inquiry",
+    "accounts_opened_24m", "bankcard_utilization", "pct_accounts_never_delinquent", "serious_delinquencies_24m",
+    "accounts_ever_120dpd", "collections_12m",
+    # engineered ratios / interactions
+    "post_loan_dti", "total_balance_to_income", "credit_limit_to_income", "loan_to_credit_limit",
+    "revolving_headroom_to_loan", "inquiry_velocity", "account_opening_velocity",
+    # recency / velocity flags
+    "recent_delinquency_12m", "any_delinquency_2y_and_utilization_high",
+    # missing-value indicators
+    "never_delinquent_flag", "no_public_record_flag", "employment_years_missing", "dti_missing",
+    "utilization_missing", "bureau_detail_missing",
+]
+NUMERIC_FEATURES = BASE_NUMERIC_FEATURES + EXTRA_NUMERIC_FEATURES
+CATEGORICAL_FEATURES = BASE_CATEGORICAL_FEATURES + ["income_verification"]
 MODEL_FEATURES = NUMERIC_FEATURES + CATEGORICAL_FEATURES
+
+# Economically expected direction of each feature, enforced as a monotonic constraint on the boosted-tree
+# models (+1 may only raise risk, -1 may only lower it, absent = unconstrained). Keeps explanations coherent.
+FEATURE_MONOTONE = {
+    "credit_score": -1, "interest_rate": 1, "loan_tenure_months": 1, "dti_ratio": 1, "loan_to_income": 1,
+    "emi_to_income": 1, "credit_utilization": 1, "credit_history_years": -1, "delayed_payments_2y": 1,
+    "recent_inquiries": 1, "previous_defaults": 1, "bankruptcies": 1,
+    "months_since_last_delinquency": -1, "months_since_recent_inquiry": -1, "accounts_opened_24m": 1,
+    "bankcard_utilization": 1, "pct_accounts_never_delinquent": -1, "serious_delinquencies_24m": 1,
+    "accounts_ever_120dpd": 1, "collections_12m": 1, "post_loan_dti": 1, "inquiry_velocity": 1,
+    "account_opening_velocity": 1, "recent_delinquency_12m": 1, "any_delinquency_2y_and_utilization_high": 1,
+}
 
 # Business-language names used in explanations.
 FEATURE_LABELS = {
@@ -164,6 +228,31 @@ FEATURE_LABELS = {
     "mortgage_accounts": "Mortgage accounts",
     "residential_status": "Residential status",
     "loan_purpose": "Loan purpose",
+    "income_verification": "Income verification status",
+    "months_since_last_delinquency": "Time since last delinquency",
+    "months_since_last_public_record": "Time since last public record / default",
+    "months_since_recent_inquiry": "Time since most recent credit inquiry",
+    "accounts_opened_24m": "Accounts opened in last 24 months",
+    "bankcard_utilization": "Credit-card utilization",
+    "pct_accounts_never_delinquent": "Share of accounts never delinquent",
+    "serious_delinquencies_24m": "Accounts 90+ days past due (last 24 months)",
+    "accounts_ever_120dpd": "Accounts ever 120+ days past due",
+    "collections_12m": "Collections in last 12 months",
+    "post_loan_dti": "Debt-to-income after the new EMI",
+    "total_balance_to_income": "Total balances relative to income",
+    "credit_limit_to_income": "Total credit limit relative to income",
+    "loan_to_credit_limit": "Loan amount relative to total credit limit",
+    "revolving_headroom_to_loan": "Unused revolving credit relative to the loan",
+    "inquiry_velocity": "Credit inquiries per year of credit history",
+    "account_opening_velocity": "New accounts relative to active accounts",
+    "recent_delinquency_12m": "Delinquency within the last 12 months",
+    "any_delinquency_2y_and_utilization_high": "Recent late payment combined with high utilization",
+    "never_delinquent_flag": "No delinquency on record",
+    "no_public_record_flag": "No public record on file",
+    "employment_years_missing": "Employment length not provided",
+    "dti_missing": "Debt-to-income not provided",
+    "utilization_missing": "Credit utilization not provided",
+    "bureau_detail_missing": "Extended bureau data not provided",
 }
 
 REQUIRED_OUTPUT_COLUMNS = [

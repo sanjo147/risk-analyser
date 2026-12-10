@@ -9,7 +9,13 @@ st.title("🏠 Home Dashboard")
 st.caption("Portfolio view of the currently loaded assessment.")
 
 if not common.has_results():
-    common.no_results_hint()
+    st.info("No assessment loaded yet. Pick a sample dataset below, upload your own on **Upload Customer Dataset**, "
+            "or score one applicant on **Individual Assessment**.", icon=":material/info:")
+    st.subheader("Sample datasets")
+    st.caption("Five synthetic datasets (invented applicants, not real people). Assess one directly, preview every "
+               "row, or download it to edit and upload yourself.")
+    common.sample_gallery()
+    common.disclaimer()
     st.stop()
 
 r = st.session_state.results
@@ -48,4 +54,10 @@ c2.plotly_chart(px.histogram(a, x="credit_score", nbins=30, color="risk_category
 st.markdown("#### Highest-risk applicants")
 common.results_table(a.nlargest(10, "default_probability"), key="home_top", height=300)
 st.caption("More charts on **Risk Analytics**; full list with filters on **Bulk Risk Assessment**.")
+
+st.divider()
+st.subheader("Sample datasets")
+st.caption(f"Currently loaded: `{st.session_state.get('source', 'unknown')}`. Assess another sample, preview it, "
+           "or download it to edit and upload yourself. All records are synthetic.")
+common.sample_gallery()
 common.disclaimer()
